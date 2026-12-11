@@ -464,7 +464,50 @@ Getting Plasma to start on a cold boot took several fixes, all on the rootfs:
    `/var/localrepo/aarch64` (`/etc/apk/repositories` = `/var/localrepo`). Rebuild its index with
    `apk index --allow-untrusted -o APKINDEX.tar.gz *.apk`. (Installing by file path also works.)
 
-## MILESTONE 7 (WIP) — WiFi (WCN3990) — blocked
+## MILESTONE 7 (WIP) — WiFi (WCN3990)
+
+### UPDATE — the "missing WPSS" diagnosis below is WRONG
+
+The WCN3990 WiFi does **not** need a WPSS remoteproc. The WiFi firmware runs on the
+**modem DSP**: MPSS boots `modem.mdt` → fetches `wlanmdsp.mbn` via **tqftpserv** →
+talks QMI to `ath10k_snoc`. The chain also needs **rmtfs** (modem EFS/calibration),
+the **in-kernel pd-mapper** (`CONFIG_QCOM_PD_MAPPER=y`; `sm7150_domains` contains
+`mpss_wlan_pd`) and the kernel QRTR stack. This matches every other WCN3990 board
+(sdm845/sc7180/sm8150 have no WPSS node either).
+
+What is now in place and working on the phone:
+
+- **DT** (`dts/sm7150-motorola-hanoip.dts`): a `qcom,rmtfs-mem` reserved-memory node
+  (`rmtfs@fde01000`, client-id 1, VMID `MSS_MSA`), as on the other sm7150 boards.
+- **Kernel config**: `CONFIG_QCOM_PD_MAPPER=y` (was `=m`; the module cannot load —
+  there is no `/lib/modules`), plus the already-present `QRTR`, `QCOM_RMTFS_MEM`,
+  `QCOM_Q6V5_PAS`, `POWER_SEQUENCING_QCOM_WCN`, `ATH10K_SNOC` and the ath10k
+  power-on patch.
+- **Firmware** (from the stock `modem` partition, `/image/`):
+  `/lib/firmware/qcom/sm7150/motorola/hanoip/modem.mbn` + `modem.b00..b29` (the DT
+  keeps `firmware-name = ".../modem.mbn"`, same as surya), and `wlanmdsp.mbn`
+  (served by tqftpserv). ath10k board data: the **stock `bdwlan.bin` → `board.bin`**
+  (`board_id 0xff`); do **not** ship linux-firmware's generic `board-2.bin`.
+- **Userspace**: `tqftpserv`, `rmtfs`, `libqrtr` from Alpine `community`
+  (no pmOS packages needed). `scripts/wifi-bringup.sh` starts the chain.
+- The modem's persist store (`persist` → `rfs/msm/mpss/`) is seeded into
+  tqftpserv's readwrite dir, and `fsg` is symlinked to the A/B `fsg_a`.
+
+**Result:** the modem boots, rmtfs serves its EFS, tqftpserv serves the full 4 MB
+`wlanmdsp.mbn`, pd-mapper registers (`Service registry locator`), and **ath10k
+completes the whole QMI handshake** — chip info (`chip_id 0x140`, `board_id 0xff`,
+fw `WLAN.HL.3.2.2-00947`), MSA regions, BDF download and cal report.
+
+**Remaining blocker:** right after the cal report the modem's WLAN PD crashes
+(`fatal error received: EX:kernel:0x0:tmr_slave1:0x1d1:PC=0xc06ddec0`) and the
+modem crash-loops, so no `wlan0`. The modem's own HOB report says
+`HOB not yet created at the factory` / `ERR: Can't access HOB file, errno = 3`
+(the *static* RF calibration HOB is unavailable — the DHOB now loads:
+`DHOB created at the factory`). Next: find where hanoip keeps the static HOB
+(candidates: the EFS partitions, `persist`, or the stock `modem` image) and serve
+it the way the stock `cnss-daemon`/`icnss` did.
+
+### Original (superseded) analysis
 
 The WCN3990 WiFi is **very close** but not working. Everything up to the QMI handshake is done:
 
